@@ -1,0 +1,33 @@
+# PlatformIO build artifacts
+.pio/
+.vscode/
+
+# Compiled binaries
+*.elf
+*.bin
+*.hex
+
+# Temporary files
+*.tmp
+*.bak
+*~
+
+# IDE files
+.DS_Store
+Thumbs.db
+
+# Debug files
+*.log
+
+# PlatformIO specific
+.pioenvs/
+.piolibdeps/
+.clang_complete
+.gcc-flags.json
+
+# Build directories
+build/
+dist/
+
+# Environment variables
+.env
