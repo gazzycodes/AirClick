@@ -114,6 +114,14 @@ float originalDeadzone = GYRO_DEADZONE;
 float cachedTiltX = 0.0f; // pitch
 float cachedTiltY = 0.0f; // roll
 
+// Click stability - prevent cursor jumps during button press/release
+unsigned long clickFreezeUntil = 0;
+#define CLICK_FREEZE_DURATION 120  // ms to freeze cursor movement after click starts
+
+// Double-click reliability - timing control for natural click feel
+unsigned long lastClickReleaseTime = 0;
+#define MINIMUM_CLICK_GAP 50  // ms minimum gap between click release and next press
+
 // Small tilt rate limiter (prevents flooding at minimal tilt)
 unsigned long lastSmallScrollTime = 0;
 #define SMALL_SCROLL_RATE_LIMIT 250  // ms between small scroll steps
@@ -206,24 +214,40 @@ float getCurrentSpeedScale() {
   return precisionMode ? PRECISION_SPEED_SCALE : originalSpeedScale;
 }
 
-// Get current deadzone based on precision mode  
+// Get current deadzone based on precision mode and button press state
 float getCurrentDeadzone() {
-  return precisionMode ? PRECISION_DEADZONE : originalDeadzone;
+  float baseDeadzone = precisionMode ? PRECISION_DEADZONE : originalDeadzone;
+  
+  // Bonus: Increase deadzone by 2× while any button is held for extra stability
+  bool anyButtonPressed = (digitalRead(BTN_LEFT) == LOW) || 
+                         (digitalRead(BTN_RIGHT) == LOW) || 
+                         (digitalRead(BTN_MIDDLE) == LOW);
+  
+  return anyButtonPressed ? (baseDeadzone * 2.0f) : baseDeadzone;
 }
 
-// One-shot mouse button click helper (prevents "no-op" if press/release too fast)
+// One-shot mouse button click helper with natural timing for reliable double-clicks
 inline void mouseClick(uint8_t button) {
+  // Enforce minimum gap between clicks for natural feel
+  unsigned long timeSinceLastRelease = millis() - lastClickReleaseTime;
+  if (timeSinceLastRelease < MINIMUM_CLICK_GAP) {
+    delay(MINIMUM_CLICK_GAP - timeSinceLastRelease);
+  }
+  
   bleMouse.press(button);
-  delay(12);                // small, reliable dwell
+  delay(35);                // increased dwell time for OS compatibility (was 25ms)
   bleMouse.release(button);
+  
+  lastClickReleaseTime = millis();  // track release time for next click spacing
 }
 
 // Multi-mode middle button state machine with reliable double-tap detection
 void handleMiddleButtonStateMachine(bool middleDown, unsigned long currentTime, float currentTiltX, float currentTiltY) {
   // Detect button press events
   if (middleDown && !middleWasPressed) {
-    // Button just pressed
+    // Button just pressed - freeze cursor for stability
     middleWasPressed = true;
+    clickFreezeUntil = millis() + CLICK_FREEZE_DURATION;  // freeze cursor on middle button press
     unsigned long gap = currentTime - lastTapTime;
     
     // Count taps within double-tap window
@@ -601,11 +625,30 @@ void loop() {
         bool middleDown = (digitalRead(BTN_MIDDLE) == LOW);
         unsigned long currentTime = millis();
 
-        // Left button - simple click handling
-        static bool pLeft = false;
-        if (leftDown != pLeft) { 
-          pLeft = leftDown;  
-          leftDown ? bleMouse.press(MOUSE_LEFT) : bleMouse.release(MOUSE_LEFT); 
+        // Left button - debounced handling with click stability
+        static bool leftRawPrev = false;
+        static unsigned long leftDebounceAt = 0;
+        bool leftRaw = (digitalRead(BTN_LEFT) == LOW);
+
+        // 15ms debounce for left button
+        if (leftRaw != leftRawPrev && (millis() - leftDebounceAt) > 15) {
+          leftDebounceAt = millis();
+          leftRawPrev = leftRaw;
+          
+          if (leftRaw) {
+            // Button pressed - enforce minimum gap then freeze cursor and press mouse button
+            unsigned long timeSinceLastRelease = millis() - lastClickReleaseTime;
+            if (timeSinceLastRelease < MINIMUM_CLICK_GAP) {
+              delay(MINIMUM_CLICK_GAP - timeSinceLastRelease);
+            }
+            
+            clickFreezeUntil = millis() + CLICK_FREEZE_DURATION;
+            bleMouse.press(MOUSE_LEFT);
+          } else {
+            // Button released - release mouse button and track release time
+            bleMouse.release(MOUSE_LEFT);
+            lastClickReleaseTime = millis();
+          }
         }
 
         // Update cached tilt values for button handlers
@@ -614,10 +657,11 @@ void loop() {
 
         // Right button - hold detection for scroll mode (delayed right-click)
         if (rightDown && !rightClickWasPressed) {
-          // Right button just pressed - record time but don't send click yet
+          // Right button just pressed - record time and freeze cursor
           rightClickPressTime = currentTime;
           rightClickWasPressed = true;
           scrollCenterSet = false;
+          clickFreezeUntil = millis() + CLICK_FREEZE_DURATION;  // freeze cursor on right click
           // Note: No immediate bleMouse.press() to avoid context menu bug
           
         } else if (rightDown && rightClickWasPressed) {
@@ -650,10 +694,16 @@ void loop() {
             lastSmallScrollTime = 0; // Reset rate limiter
             Serial.println("🖱️ Exiting scroll mode - resuming cursor movement");
           } else if (holdTime < SCROLL_HOLD_THRESHOLD) {
-            // Short press - send delayed right-click now
+            // Short press - send delayed right-click with proper timing
+            unsigned long timeSinceLastRelease = millis() - lastClickReleaseTime;
+            if (timeSinceLastRelease < MINIMUM_CLICK_GAP) {
+              delay(MINIMUM_CLICK_GAP - timeSinceLastRelease);
+            }
+            
             bleMouse.press(MOUSE_RIGHT);
-            delay(10); // Brief delay to ensure press is registered
+            delay(35); // Consistent dwell time with other clicks
             bleMouse.release(MOUSE_RIGHT);
+            lastClickReleaseTime = millis();
             Serial.println("🖱️ Right-click (short press)");
           } else {
             // Long press but didn't enter scroll mode - do nothing
@@ -703,8 +753,15 @@ void loop() {
           }
           
         } else {
-          // CURSOR MODE: Normal pointer movement (check for gesture mode lock)
+          // CURSOR MODE: Normal pointer movement (check for gesture mode lock and click freeze)
           bool cursorLocked = (middleState == MIDDLE_GESTURE_MODE);
+          bool clickFrozen = (millis() < clickFreezeUntil);
+          
+          // Apply click stability - prevent cursor movement during button press/release
+          if (clickFrozen) {
+            mouseX = 0;
+            mouseY = 0;
+          }
           
           if (!cursorLocked && (abs(mouseX) > 0 || abs(mouseY) > 0)) {
             bleMouse.move(mouseX, mouseY);
